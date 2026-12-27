@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import logging
 import os
+from pathlib import Path
 
 from telegram import (
     BotCommand,
@@ -34,8 +35,34 @@ STORE_URL = os.getenv("STORE_URL", "").strip()
 SUPPORT_URL = os.getenv("SUPPORT_URL", "").strip()
 PAYMENT_INFO = os.getenv(
     "PAYMENT_INFO",
-    "សូមផ្ញើប្រាក់តាម KHQR / ABA ហើយផ្ញើរូបវិក្កយបត្រមក Admin ដើម្បីអនុម័ត।",
+    "🏦 ACLEDA Bank / KHQR\n"
+    "👤 ឈ្មោះគណនី: សុង ពិសិត\n"
+    "💵 លេខគណនី (USD): 0100-06354424-15\n"
+    "សូមស្កេន KHQR ឬផ្ទេរប្រាក់ ហើយផ្ញើរូបវិក្កយបត្រមក Admin ដើម្បីអនុម័ត។",
 ).strip()
+KHQR_IMAGE_PATH = Path(
+    os.getenv("KHQR_IMAGE_PATH", str(Path(__file__).with_name("data") / "acleda_khqr.jpg"))
+)
+
+
+async def send_khqr_photo(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    caption: str,
+) -> None:
+    """ផ្ញើរូបភាព ACLEDA KHQR ទៅកាន់អតិថិជនប្រសិនបើមានឯកសាររូបភាព។"""
+    if not KHQR_IMAGE_PATH.exists():
+        return
+    try:
+        with KHQR_IMAGE_PATH.open("rb") as photo:
+            await context.bot.send_photo(
+                chat_id=chat_id,
+                photo=photo,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+            )
+    except (OSError, TelegramError) as e:
+        logger.warning("មិនអាចផ្ញើរូបភាព KHQR បានទេ: %s", e)
 
 
 def get_store_data(context: ContextTypes.DEFAULT_TYPE) -> dict:
@@ -501,6 +528,17 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 ),
                 parse_mode=ParseMode.HTML,
             )
+            await send_khqr_photo(
+                context,
+                chat_id=query.message.chat_id,
+                caption=(
+                    f"🏦 <b>ACLEDA KHQR — ការបញ្ជាទិញ #{order['id']}</b>\n"
+                    f"👤 ឈ្មោះគណនី: សុង ពិសិត\n"
+                    f"💵 ចំនួនទឹកប្រាក់: <b>${order['amount']:.2f} USD</b>\n"
+                    f"🔢 លេខគណនី (USD): <code>0100-06354424-15</code>\n"
+                    "សូមផ្ញើរូបវិក្កយបត្រមក Admin ក្រោយពេលបង់ប្រាក់។"
+                ),
+            )
             if OWNER_ID:
                 try:
                     await context.bot.send_message(
@@ -539,6 +577,17 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 [[InlineKeyboardButton("⬅️ ត្រឡប់ក្រោយ", callback_data="menu:balance")]]
             ),
             parse_mode=ParseMode.HTML,
+        )
+        await send_khqr_photo(
+            context,
+            chat_id=query.message.chat_id,
+            caption=(
+                f"🏦 <b>ACLEDA KHQR — បញ្ចូលលុយ ${amount:.2f} USD</b>\n"
+                f"👤 ឈ្មោះគណនី: សុង ពិសិត\n"
+                f"🔢 លេខគណនី (USD): <code>0100-06354424-15</code>\n"
+                f"🆔 User ID: <code>{user.id}</code>\n"
+                "សូមផ្ញើរូបវិក្កយបត្រមក Admin ក្រោយពេលបង់ប្រាក់។"
+            ),
         )
         if OWNER_ID:
             try:
