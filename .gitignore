@@ -1,6 +1,12 @@
 .env
+.venv/
+venv/
 __pycache__/
 *.pyc
+*.db
+*.db-wal
+*.db-shm
 data/blocked_domains.json
 data/store.json
 data/acleda_khqr.jpg
+new_bot_tmp.py

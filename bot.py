@@ -1,676 +1,1057 @@
-# Telegram Bot ដើម្បីការពារតំណភ្ជាប់គ្រោះថ្នាក់ (Malicious Link Protection)
-# ដំឡើង library: pip install -r requirements.txt
-# កំណត់ Token ក្នុងឯកសារ .env ឬ PowerShell:
-#   $env:TELEGRAM_BOT_TOKEN="YOUR_BOT_TOKEN"
-#   python bot.py
+from __future__ import annotations
 
-import asyncio
 import html
-import json
 import logging
-import os
 import re
-from pathlib import Path
-from urllib.parse import urlparse
 
-from telegram import Message, MessageEntity, Update
-from telegram.constants import ChatMemberStatus, ChatType, ParseMode
-from telegram.error import BadRequest, Forbidden, TelegramError
+from telegram import (
+    BotCommand,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Update,
+)
+from telegram.constants import ParseMode
+from telegram.error import TelegramError
 from telegram.ext import (
-    ApplicationBuilder,
+    Application,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
+    ConversationHandler,
     MessageHandler,
     filters,
 )
 
-import store
-import store_handlers
+from config import Config, load_config
+from db import Database, format_cents, parse_amount_to_cents, utc_now_iso
+from security_guard import register_security_handlers
 
-# កំណត់ Logging
 logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     level=logging.INFO,
 )
-logger = logging.getLogger(__name__)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logger = logging.getLogger("devpiseth168_bot")
 
-# បញ្ជីដូម៉ែនគ្រោះថ្នាក់លំនាំដើម (សរសេរជាអក្សរតូច គ្មាន http:// ឬ www.)
-DEFAULT_SUSPICIOUS_DOMAINS: set[str] = {
-    "phishing.com",
-    "malware-test.net",
-    "suspicious-link.xyz",
-    "free-gift.local",
-}
+# Conversation states
+TOPUP_CUSTOM_AMOUNT, TOPUP_PROOF = range(2)
+ORDER_NOTE = 10
 
-def _load_dotenv() -> None:
-    """ផ្ទុកតម្លៃពីឯកសារ .env ដោយមិនជាន់ពីលើ environment variable ដែលមានស្រាប់។"""
-    env_path = Path(__file__).with_name(".env")
-    if not env_path.exists():
-        return
-    try:
-        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, value = line.split("=", 1)
-            key = key.strip()
-            value = value.strip().strip('"').strip("'")
-            if key and key not in os.environ:
-                os.environ[key] = value
-    except OSError as e:
-        logger.warning("មិនអាចអានឯកសារ .env បានទេ: %s", e)
+APPROVAL_PATTERN = re.compile(r"^(topup|order)_(approve|reject):(\d+)$")
 
 
-_load_dotenv()
-
-BLOCKLIST_PATH = Path(
-    os.getenv("BLOCKLIST_FILE", str(Path(__file__).with_name("data") / "blocked_domains.json"))
-)
+def get_cfg(context: ContextTypes.DEFAULT_TYPE) -> Config:
+    return context.application.bot_data["config"]
 
 
-def _get_warning_delete_seconds() -> int:
-    raw = os.getenv("WARNING_DELETE_SECONDS", "15").strip()
-    try:
-        return max(0, int(raw))
-    except ValueError:
-        logger.warning("តម្លៃ WARNING_DELETE_SECONDS='%s' មិនត្រឹមត្រូវ; ប្រើ 15 វិនាទី។", raw)
-        return 15
+def get_db(context: ContextTypes.DEFAULT_TYPE) -> Database:
+    return context.application.bot_data["db"]
 
 
-WARNING_DELETE_SECONDS = _get_warning_delete_seconds()
-SKIP_ADMINS = os.getenv("SKIP_ADMINS", "false").strip().lower() in ("1", "true", "yes", "on")
-BLOCK_ARCHIVES = os.getenv("BLOCK_ARCHIVES", "false").strip().lower() in ("1", "true", "yes", "on")
-
-# Regex សម្រាប់ស្វែងរក URL និង domain ក្នុងអត្ថបទ
-URL_PATTERN = re.compile(
-    r"(?i)(?:https?|hxxps?)://[^\s<>\"']+|www\.[^\s<>\"']+|"
-    r"\b(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d{1,5})?(?:/[^\s<>\"']*)?"
-)
-
-# ច្បាប់សុវត្ថិភាពពី IT Security Handbook (EEC Teams by PISETH SONG)
-# 1. កន្ទុយ File មានហានិភ័យខ្ពស់ (ដាច់ខាតកុំបើក -> លុបចោល)
-DANGEROUS_EXTENSIONS: dict[str, str] = {
-    ".exe": "កម្មវិធី Executable — ហានិភ័យខ្ពស់បំផុត (៥ ផ្កាយ)",
-    ".msi": "Windows Installer — ហានិភ័យខ្ពស់ (៤ ផ្កាយ)",
-    ".msp": "Windows Installer Patch — ហានិភ័យខ្ពស់",
-    ".bat": "Command/Batch Script — ហានិភ័យខ្ពស់បំផុត (៥ ផ្កាយ)",
-    ".cmd": "Command/Batch Script — ហានិភ័យខ្ពស់បំផុត (៥ ផ្កាយ)",
-    ".ps1": "PowerShell Script — ហានិភ័យខ្ពស់បំផុត (៥ ផ្កាយ)",
-    ".js": "JavaScript File — ហានិភ័យខ្ពស់ (៤ ផ្កាយ)",
-    ".jse": "Encoded JavaScript File — ហានិភ័យខ្ពស់",
-    ".vbs": "VB Script — ហានិភ័យខ្ពស់ (៤ ផ្កាយ)",
-    ".vbe": "Encoded VB Script — ហានិភ័យខ្ពស់",
-    ".wsf": "Windows Script File — ហានិភ័យខ្ពស់",
-    ".wsh": "Windows Script Host File — ហានិភ័យខ្ពស់",
-    ".scr": "System Fake File (.scr) — ហានិភ័យខ្ពស់ (៤ ផ្កាយ)",
-    ".com": "System Fake File (.com) — ហានិភ័យខ្ពស់ (៤ ផ្កាយ)",
-    ".pif": "System Fake File (.pif) — ហានិភ័យខ្ពស់ (៤ ផ្កាយ)",
-    ".jar": "Java Executable — ហានិភ័យមធ្យម-ខ្ពស់",
-    ".hta": "HTML Application — ហានិភ័យខ្ពស់",
-    ".reg": "Registry File — ហានិភ័យខ្ពស់",
-    ".iso": "Disk Image — ហានិភ័យខ្ពស់",
-    ".img": "Disk Image — ហានិភ័យខ្ពស់",
-    ".z": "ឯកសារបង្រួមសង្ស័យ (.z)",
-    # ឯកសារការិយាល័យមាន Macro
-    ".docm": "Word មាន Macro — ហាមចុច Enable Content",
-    ".xlsm": "Excel មាន Macro — ហាមចុច Enable Content",
-    ".pptm": "PowerPoint មាន Macro — ហាមចុច Enable Content",
-    # Shortcut បន្លំ
-    ".url": "Shortcut បន្លំ (.url) — កុំចុចបើក",
-    ".lnk": "Shortcut បន្លំ (.lnk) — កុំចុចបើក",
-    # កម្មវិធីទូរស័ព្ទក្រៅប្រព័ន្ធ
-    ".apk": "កម្មវិធី Android ក្រៅប្រព័ន្ធ (.apk) — ងាយឆ្លង Spyware",
-}
-
-# 2. File បង្រួម (Archive) -> ព្រមានឱ្យពិនិត្យប្រភព និងស្កេនមុន Extract
-#    (ឬលុបចោលប្រសិនបើកំណត់ BLOCK_ARCHIVES=true)
-ARCHIVE_EXTENSIONS: set[str] = {".zip", ".rar", ".7z"}
-
-# 3. បញ្ជីឈ្មោះ File គួរសង្ស័យ និងហាមបើកដាច់ខាត
-SUSPICIOUS_FILENAMES: set[str] = {
-    "crack.exe",
-    "keygen.exe",
-    "activator.exe",
-    "patch.exe",
-    "loader.exe",
-    "hacktool.exe",
-    "free.exe",
-    "update.exe",
-    "password_reset.exe",
-}
-
-# 4. ល្បិចពង្រីកកន្ទុយពីរជាន់ (Double Extension Trick) ដូចជា photo.jpg.exe, invoice.pdf.exe, format9.PDF.z
-DOUBLE_EXTENSION_PATTERN = re.compile(
-    r"(?i)\.(?:pdf|doc|docx|xls|xlsx|ppt|pptx|txt|jpg|jpeg|png|mp4)\."
-    r"(?:exe|scr|bat|cmd|com|pif|vbs|vbe|js|jse|wsf|wsh|msi|msp|lnk|url|ps1|hta|reg|jar|apk|docm|xlsm|pptm|z|zip|rar|7z|iso|img|gz|tar)$"
-)
+def is_owner(user_id: int | None, cfg: Config) -> bool:
+    return bool(cfg.owner_id and user_id == cfg.owner_id)
 
 
-def analyze_document(file_name: str | None) -> tuple[str, str] | None:
-    """វិភាគឈ្មោះឯកសារតាមច្បាប់ IT Security Handbook។
-
-    ត្រឡប់ (action, reason) ដែល action ជា 'delete' ឬ 'warn', ឬ None ប្រសិនបើសុវត្ថិភាព។
-    """
-    if not file_name:
-        return None
-    cleaned = file_name.strip()
-    lower_name = cleaned.lower()
-
-    if DOUBLE_EXTENSION_PATTERN.search(cleaned):
-        return ("delete", f"ឯកសារបន្លំប្រភេទ (Double Extension): {cleaned}")
-
-    if lower_name in SUSPICIOUS_FILENAMES:
-        return ("delete", f"ឈ្មោះឯកសារគួរសង្ស័យហាមបើកដាច់ខាត ({cleaned})")
-
-    ext = Path(cleaned).suffix.lower()
-    if ext in DANGEROUS_EXTENSIONS:
-        return ("delete", f"{DANGEROUS_EXTENSIONS[ext]} ({ext})")
-
-    if ext in ARCHIVE_EXTENSIONS:
-        action = "delete" if BLOCK_ARCHIVES else "warn"
-        return (
-            action,
-            f"ឯកសារបង្រួម ({ext}) — សូមពិនិត្យប្រភព និងស្កេន Antivirus មុនពន្លា (Extract)",
-        )
-
-    return None
+def fmt_money(cents: int, cfg: Config) -> str:
+    return format_cents(cents, cfg.currency_symbol)
 
 
-def detect_dangerous_document(file_name: str | None) -> str | None:
-    """ពិនិត្យឈ្មោះឯកសារថាជាហានិភ័យត្រូវលុបចោលឬអត់។"""
-    result = analyze_document(file_name)
-    if result and result[0] == "delete":
-        return result[1]
-    return None
+def user_label(user_id: int, username: str | None, full_name: str) -> str:
+    safe_name = html.escape(full_name or "User")
+    if username:
+        return f"{safe_name} (@{html.escape(username)}) — <code>{user_id}</code>"
+    return f"{safe_name} — <code>{user_id}</code>"
 
 
-def normalize_domain(raw_value: str) -> str | None:
-    """សម្អាត និងបំប្លែង URL ឬ domain ទៅជា hostname អក្សរតូច។"""
-    candidate = raw_value.strip().strip("<>\"'()[]{}.,;:!?")
-    if not candidate:
-        return None
-
-    # គាំទ្រ link ដែលគេកែ hxxp:// ឬ hxxps://
-    if re.match(r"(?i)^hxxps?://", candidate):
-        candidate = "http" + candidate[4:]
-    elif not re.match(r"(?i)^https?://", candidate):
-        candidate = f"http://{candidate}"
-
-    try:
-        parsed = urlparse(candidate)
-        hostname = (parsed.hostname or "").strip().lower().rstrip(".")
-        if hostname.startswith("www."):
-            hostname = hostname[4:]
-    except ValueError:
-        return None
-
-    if not hostname or "." not in hostname:
-        return None
-    return hostname
+def main_menu_keyboard(user_id: int, cfg: Config) -> InlineKeyboardMarkup:
+    rows = [
+        [
+            InlineKeyboardButton("👤 My Profile / ID", callback_data="menu:profile"),
+            InlineKeyboardButton("💳 Top Up Wallet", callback_data="menu:topup"),
+        ],
+        [
+            InlineKeyboardButton("🛒 Shop / Order", callback_data="menu:shop"),
+            InlineKeyboardButton("📦 My Orders", callback_data="menu:orders"),
+        ],
+        [InlineKeyboardButton("❓ Help", callback_data="menu:help")],
+    ]
+    if is_owner(user_id, cfg):
+        rows.append([InlineKeyboardButton("👑 Admin Panel", callback_data="menu:admin")])
+    return InlineKeyboardMarkup(rows)
 
 
-def load_blocklist() -> set[str]:
-    """ផ្ទុកបញ្ជីដូម៉ែនហាមឃាត់ពីឯកសារ JSON (ឬប្រើលំនាំដើមបើមិនទាន់មាន)។"""
-    if not BLOCKLIST_PATH.exists():
-        return set(DEFAULT_SUSPICIOUS_DOMAINS)
-
-    try:
-        data = json.loads(BLOCKLIST_PATH.read_text(encoding="utf-8"))
-        if isinstance(data, list):
-            cleaned = {d for item in data if isinstance(item, str) and (d := normalize_domain(item))}
-            return cleaned
-        logger.warning("ទម្រង់ %s មិនត្រឹមត្រូវ; ប្រើបញ្ជីលំនាំដើម។", BLOCKLIST_PATH)
-    except (OSError, json.JSONDecodeError) as e:
-        logger.warning("មិនអាចអាន %s បានទេ: %s", BLOCKLIST_PATH, e)
-
-    return set(DEFAULT_SUSPICIOUS_DOMAINS)
-
-
-def save_blocklist(domains: set[str]) -> None:
-    """រក្សាទុកបញ្ជីដូម៉ែនហាមឃាត់ទៅឯកសារ JSON ដោយសុវត្ថិភាព។"""
-    BLOCKLIST_PATH.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = BLOCKLIST_PATH.with_suffix(BLOCKLIST_PATH.suffix + ".tmp")
-    temp_path.write_text(
-        json.dumps(sorted(domains), ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    temp_path.replace(BLOCKLIST_PATH)
-
-
-def extract_domains_from_text(text: str) -> set[str]:
-    """ទាញយក hostname/domain ទាំងអស់ពីអត្ថបទធម្មតាដោយ regex។"""
-    domains: set[str] = set()
-    for match in URL_PATTERN.findall(text):
-        hostname = normalize_domain(match)
-        if hostname:
-            domains.add(hostname)
-    return domains
-
-
-def extract_domains(message: Message) -> set[str]:
-    """ទាញយក hostname/domain ទាំងអស់ពី text, caption និង hyperlink entities របស់សារ។"""
-    domains: set[str] = set()
-    urls: list[str] = []
-
-    # 1. ទាញ URL ពី text entities (ប្រើ parse_entity ដើម្បីគាំទ្រ UTF-16 offset ជាមួយ emoji/អក្សរខ្មែរ)
-    if message.text and message.entities:
-        for entity in message.entities:
-            if entity.type == MessageEntity.TEXT_LINK and entity.url:
-                urls.append(entity.url)
-            elif entity.type == MessageEntity.URL:
-                urls.append(message.parse_entity(entity))
-
-    # 2. ទាញ URL ពី caption entities
-    if message.caption and message.caption_entities:
-        for entity in message.caption_entities:
-            if entity.type == MessageEntity.TEXT_LINK and entity.url:
-                urls.append(entity.url)
-            elif entity.type == MessageEntity.URL:
-                urls.append(message.parse_caption_entity(entity))
-
-    for raw_url in urls:
-        hostname = normalize_domain(raw_url)
-        if hostname:
-            domains.add(hostname)
-
-    # 3. ទាញ URL បន្ថែមពីអត្ថបទ និង caption ដោយ regex
-    for content in (message.text, message.caption):
-        if content:
-            domains.update(extract_domains_from_text(content))
-
-    return domains
-
-
-def find_suspicious_domains(domains: set[str], blocklist: set[str]) -> list[str]:
-    """រកមើលដូម៉ែនដែលត្រូវគ្នា ឬជា subdomain របស់ដូម៉ែនហាមឃាត់។"""
-    return sorted(
-        hostname
-        for hostname in domains
-        if any(hostname == bad or hostname.endswith(f".{bad}") for bad in blocklist)
+def approval_keyboard(kind: str, item_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("✅ Approve", callback_data=f"{kind}_approve:{item_id}"),
+                InlineKeyboardButton("❌ Reject", callback_data=f"{kind}_reject:{item_id}"),
+            ]
+        ]
     )
 
 
-def get_blocklist(context: ContextTypes.DEFAULT_TYPE) -> set[str]:
-    """ទាញយកបញ្ជីដូម៉ែនហាមឃាត់ពី bot_data។"""
-    blocklist = context.bot_data.get("blocklist")
-    if isinstance(blocklist, set):
-        return blocklist
-    loaded = load_blocklist()
-    context.bot_data["blocklist"] = loaded
-    return loaded
+def ensure_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> dict:
+    tg_user = update.effective_user
+    return get_db(context).upsert_user(
+        tg_user.id,
+        tg_user.username,
+        tg_user.full_name,
+    )
 
 
-async def is_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
-    """ពិនិត្យថាអ្នកផ្ញើសារជា Administrator ឬ Owner (រួមទាំង Anonymous Admin)។"""
-    chat = update.effective_chat
-    message = update.effective_message
-    user = update.effective_user
-    if not chat or chat.type == ChatType.PRIVATE:
+def build_profile_text(user_row: dict, cfg: Config, approved_orders: int) -> str:
+    uid = user_row["user_id"]
+    role = "👑 Owner / Admin" if is_owner(uid, cfg) else "👤 Customer"
+    uname = f"@{html.escape(user_row['username'])}" if user_row.get("username") else "Not set"
+    text = (
+        "<b>👤 Your Profile</b>\n\n"
+        f"• <b>Telegram ID:</b> <code>{uid}</code> (tap to copy)\n"
+        f"• <b>Name:</b> {html.escape(user_row['full_name'])}\n"
+        f"• <b>Username:</b> {uname}\n"
+        f"• <b>Role:</b> {role}\n"
+        f"• <b>Wallet Balance:</b> <b>{fmt_money(user_row['balance_cents'], cfg)}</b>\n"
+        f"• <b>Approved Orders:</b> {approved_orders}"
+    )
+    if cfg.owner_id == 0:
+        text += (
+            "\n\n<i>⚙️ Setup hint: OWNER_ID is not set yet. Copy the ID above, "
+            "paste it into <code>OWNER_ID=</code> in your <code>.env</code> file, "
+            "and restart the bot to receive ✅ Approve / ❌ Reject buttons.</i>"
+        )
+    return text
+
+
+def build_topup_admin_caption(topup: dict, customer_row: dict, cfg: Config) -> str:
+    proof_txt = html.escape((topup.get("proof_text") or "No note provided")[:400])
+    return (
+        f"<b>💳 New Top-Up Request #{topup['id']}</b>\n\n"
+        f"• <b>User:</b> {user_label(customer_row['user_id'], customer_row.get('username'), customer_row['full_name'])}\n"
+        f"• <b>Amount:</b> <b>{fmt_money(topup['amount_cents'], cfg)}</b>\n"
+        f"• <b>Proof / Note:</b> {proof_txt}\n"
+        f"• <b>Created:</b> {html.escape(topup['created_at'])}\n\n"
+        "Tap a button below to approve or reject:"
+    )
+
+
+def build_order_admin_text(order: dict, customer_row: dict, cfg: Config) -> str:
+    note_txt = html.escape(order.get("customer_note") or "None")
+    return (
+        f"<b>🛒 New Order #{order['id']}</b>\n\n"
+        f"• <b>User:</b> {user_label(customer_row['user_id'], customer_row.get('username'), customer_row['full_name'])}\n"
+        f"• <b>Product:</b> {html.escape(order['product_name'])}\n"
+        f"• <b>Quantity:</b> {order['quantity']}\n"
+        f"• <b>Total Paid (Wallet):</b> <b>{fmt_money(order['total_cents'], cfg)}</b>\n"
+        f"• <b>Customer Note:</b> {note_txt}\n"
+        f"• <b>Created:</b> {html.escape(order['created_at'])}\n\n"
+        "<i>Rejecting automatically refunds the customer's wallet.</i>"
+    )
+
+
+async def send_topup_to_owner(
+    context: ContextTypes.DEFAULT_TYPE,
+    topup: dict,
+    customer_row: dict,
+) -> bool:
+    cfg = get_cfg(context)
+    if not cfg.owner_id:
         return False
-
-    # Anonymous admin ផ្ញើសារក្នុងនាម group ផ្ទាល់
-    if message and message.sender_chat and message.sender_chat.id == chat.id:
-        return True
-
-    if not user:
-        return False
-
+    caption = build_topup_admin_caption(topup, customer_row, cfg)
+    markup = approval_keyboard("topup", topup["id"])
     try:
-        member = await context.bot.get_chat_member(chat.id, user.id)
-        return member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER)
-    except TelegramError as e:
-        logger.warning("មិនអាចពិនិត្យសិទ្ធិ admin បានទេ (chat=%s, user=%s): %s", chat.id, user.id, e)
-        return False
-
-
-async def delete_message_later(message: Message, delay_seconds: int) -> None:
-    """លុបសារជូនដំណឹងរបស់ bot ក្រោយពេលកំណត់ ដើម្បីកុំឱ្យរញ៉េរញ៉ៃក្នុង group។"""
-    if delay_seconds <= 0:
-        return
-    await asyncio.sleep(delay_seconds)
-    try:
-        await message.delete()
-    except (BadRequest, Forbidden):
-        pass
-    except TelegramError as e:
-        logger.debug("មិនអាចលុបសារជូនដំណឹងបានទេ: %s", e)
-
-
-async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """ឆ្លើយតបពេលមានអ្នកប្រើពាក្យបញ្ជា /start"""
-    if update.message:
-        user_name = update.effective_user.first_name if update.effective_user else "អ្នកប្រើប្រាស់"
-        await update.message.reply_text(
-            store_handlers.build_home_text(user_name),
-            reply_markup=store_handlers.build_home_keyboard(context.bot.username),
-            parse_mode=ParseMode.HTML,
-        )
-
-
-async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """ឆ្លើយតបពេលមានអ្នកប្រើពាក្យបញ្ជា /help"""
-    if update.message:
-        await update.message.reply_text(
-            "ការប្រើប្រាស់:\n"
-            "• 🛍 Digital Store: ទិញសេវាកម្ម និងគណនីឌីជីថល។\n"
-            "• 🛡 IT Security: ពិនិត្យតំណភ្ជាប់ និងឯកសារគ្រោះថ្នាក់តាម IT Security Handbook។\n\n"
-            "ពាក្យបញ្ជា Store:\n"
-            "• /products — មើលបញ្ជីទំនិញ\n"
-            "• /search <keyword> — ស្វែងរកទំនិញ\n"
-            "• /profile — គណនី & សមតុល្យ\n"
-            "• /balance — បញ្ចូលលុយ (Top Up)\n"
-            "• /orders — មើលការបញ្ជាទិញ\n\n"
-            "ពាក្យបញ្ជា Security:\n"
-            "• /rules — វិធានការសុវត្ថិភាព ៥ ចំណុច និងរបៀបបើកមើលកន្ទុយ File\n"
-            "• /check <url> — សាកល្បងពិនិត្យតំណភ្ជាប់\n"
-            "• /block <domain> — បន្ថែមដូម៉ែនចូលបញ្ជីហាមឃាត់ (Admin ក្នុង Group)\n"
-            "• /unblock <domain> — ដកដូម៉ែនចេញពីបញ្ជីហាមឃាត់ (Admin ក្នុង Group)\n"
-            "• /listblocked — មើលបញ្ជីដូម៉ែនដែលកំពុងហាមឃាត់ (Admin ក្នុង Group)"
-        )
-
-
-async def rules_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """បង្ហាញវិធានការសុវត្ថិភាព ៥ ចំណុច ពី IT Security Handbook។"""
-    if update.message:
-        await update.message.reply_text(
-            "🛡 វិធានការសុវត្ថិភាព ៥ ចំណុចមុនពេលបើកឯកសារ:\n"
-            "1. ពិនិត្យមើលកន្ទុយ File ពិតប្រាកដជានិច្ច (ចុចស្តាំ -> Properties)\n"
-            "2. ស្កេនមុនបើក (Scan with Microsoft Defender ឬ Antivirus)\n"
-            "3. ❌ កុំបើក File ពីប្រភពមិនច្បាស់លាស់ (Telegram/Email/USB)\n"
-            "4. ហាមបិទ Antivirus ដាច់ខាត\n"
-            "5. ធ្វើបច្ចុប្បន្នភាព Windows និង Office ជានិច្ច\n\n"
-            "🛠 របៀបបើកបង្ហាញកន្ទុយ File (Show File Name Extensions):\n"
-            "1. បើក File Explorer\n"
-            "2. ចុច View -> Show\n"
-            '3. គ្រីស (Check) លើ "File name extensions"\n\n'
-            "🚫 File ដែល Bot លុបស្វ័យប្រវត្តិ:\n"
-            "• Double Extension (photo.jpg.exe, invoice.pdf.exe, .PDF.z)\n"
-            "• កម្មវិធី/Script: .exe .msi .bat .cmd .ps1 .js .vbs .scr .com .pif .jar\n"
-            "• Office Macro: .docm .xlsm .pptm (ហាមចុច Enable Content)\n"
-            "• Shortcut/Mobile: .url .lnk .apk\n"
-            "• ឈ្មោះគួរសង្ស័យ: Crack/Keygen/Activator/Patch/Loader/HackTool/Free/Update/Password_Reset .exe\n"
-            "⚠️ File បង្រួម (.zip, .rar, .7z)៖ Bot នឹងផ្ញើសារព្រមានមុនពន្លា (Extract)។"
-        )
-
-
-async def check_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """ពិនិត្យតំណភ្ជាប់ ឬអត្ថបទដោយមិនលុបសារ។"""
-    message = update.effective_message
-    if not message:
-        return
-
-    raw_text = " ".join(context.args) if context.args else ""
-    if not raw_text:
-        await message.reply_text("សូមបញ្ចូលតំណភ្ជាប់។ ឧទាហរណ៍: /check https://example.com")
-        return
-
-    domains = extract_domains_from_text(raw_text)
-    if not domains:
-        await message.reply_text("រកមិនឃើញដូម៉ែនត្រឹមត្រូវក្នុងអត្ថបទដែលអ្នកបញ្ចូលទេ។")
-        return
-
-    matched = find_suspicious_domains(domains, get_blocklist(context))
-    if matched:
-        await message.reply_text(
-            f"⚠️ តំណភ្ជាប់នេះមានផ្ទុកដូម៉ែនហាមឃាត់: {', '.join(matched)}"
-        )
-    else:
-        await message.reply_text(
-            f"✅ មិនទាន់ឃើញដូម៉ែនហាមឃាត់ក្នុង: {', '.join(sorted(domains))}"
-        )
-
-
-async def block_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """បន្ថែមដូម៉ែនចូលបញ្ជីហាមឃាត់ (សម្រាប់តែ Group Admin)។"""
-    message = update.effective_message
-    chat = update.effective_chat
-    if not message or not chat:
-        return
-
-    if chat.type == ChatType.PRIVATE or not await is_admin(update, context):
-        await message.reply_text("⛔ ពាក្យបញ្ជានេះសម្រាប់តែ Group Administrator ប៉ុណ្ណោះ។")
-        return
-
-    if not context.args:
-        await message.reply_text("សូមបញ្ចូលដូម៉ែន។ ឧទាហរណ៍: /block phishing.com")
-        return
-
-    domain = normalize_domain(context.args[0])
-    if not domain:
-        await message.reply_text("ដូម៉ែនមិនត្រឹមត្រូវទេ។ ឧទាហរណ៍: /block phishing.com")
-        return
-
-    blocklist = get_blocklist(context)
-    if domain in blocklist:
-        await message.reply_text(f"ℹ️ ដូម៉ែន {domain} មានក្នុងបញ្ជីហាមឃាត់រួចហើយ។")
-        return
-
-    blocklist.add(domain)
-    try:
-        save_blocklist(blocklist)
-    except OSError as e:
-        blocklist.discard(domain)
-        logger.error("មិនអាចរក្សាទុក blocklist បានទេ: %s", e)
-        await message.reply_text("មានបញ្ហាក្នុងការរក្សាទុកបញ្ជីដូម៉ែន។")
-        return
-
-    logger.info("Admin បានបន្ថែមដូម៉ែន %s ចូល blocklist (chat=%s)", domain, chat.id)
-    await message.reply_text(f"✅ បានបន្ថែមដូម៉ែន {domain} ចូលបញ្ជីហាមឃាត់។")
-
-
-async def unblock_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """ដកដូម៉ែនចេញពីបញ្ជីហាមឃាត់ (សម្រាប់តែ Group Admin)។"""
-    message = update.effective_message
-    chat = update.effective_chat
-    if not message or not chat:
-        return
-
-    if chat.type == ChatType.PRIVATE or not await is_admin(update, context):
-        await message.reply_text("⛔ ពាក្យបញ្ជានេះសម្រាប់តែ Group Administrator ប៉ុណ្ណោះ។")
-        return
-
-    if not context.args:
-        await message.reply_text("សូមបញ្ចូលដូម៉ែន។ ឧទាហរណ៍: /unblock phishing.com")
-        return
-
-    domain = normalize_domain(context.args[0])
-    if not domain:
-        await message.reply_text("ដូម៉ែនមិនត្រឹមត្រូវទេ។")
-        return
-
-    blocklist = get_blocklist(context)
-    if domain not in blocklist:
-        await message.reply_text(f"ℹ️ រកមិនឃើញដូម៉ែន {domain} ក្នុងបញ្ជីហាមឃាត់ទេ។")
-        return
-
-    blocklist.remove(domain)
-    try:
-        save_blocklist(blocklist)
-    except OSError as e:
-        blocklist.add(domain)
-        logger.error("មិនអាចរក្សាទុក blocklist បានទេ: %s", e)
-        await message.reply_text("មានបញ្ហាក្នុងការរក្សាទុកបញ្ជីដូម៉ែន។")
-        return
-
-    logger.info("Admin បានដកដូម៉ែន %s ចេញពី blocklist (chat=%s)", domain, chat.id)
-    await message.reply_text(f"✅ បានដកដូម៉ែន {domain} ចេញពីបញ្ជីហាមឃាត់។")
-
-
-async def list_blocked_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """បង្ហាញបញ្ជីដូម៉ែនដែលកំពុងហាមឃាត់ (សម្រាប់តែ Group Admin)។"""
-    message = update.effective_message
-    chat = update.effective_chat
-    if not message or not chat:
-        return
-
-    if chat.type == ChatType.PRIVATE or not await is_admin(update, context):
-        await message.reply_text("⛔ ពាក្យបញ្ជានេះសម្រាប់តែ Group Administrator ប៉ុណ្ណោះ។")
-        return
-
-    blocklist = sorted(get_blocklist(context))
-    if not blocklist:
-        await message.reply_text("បញ្ជីដូម៉ែនហាមឃាត់កំពុងទទេ។")
-        return
-
-    items = "\n".join(f"• {domain}" for domain in blocklist)
-    await message.reply_text(f"បញ្ជីដូម៉ែនហាមឃាត់ ({len(blocklist)}):\n{items}")
-
-
-async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """ពិនិត្យសារ និងលុបចោលប្រសិនបើមានតំណភ្ជាប់ ឬឯកសារគ្រោះថ្នាក់។"""
-    message = update.effective_message
-    chat = update.effective_chat
-    if not message or not chat or not (message.text or message.caption or message.document):
-        return
-
-    # ពិនិត្យតំណភ្ជាប់ និងឯកសារតាមច្បាប់ IT Security Handbook
-    delete_reasons: list[str] = []
-    warn_reasons: list[str] = []
-
-    domains = extract_domains(message) if (message.text or message.caption) else set()
-    matched = find_suspicious_domains(domains, get_blocklist(context))
-    if matched:
-        delete_reasons.append(f"តំណភ្ជាប់ហាមឃាត់: {', '.join(matched)}")
-
-    if message.document:
-        logger.info(
-            "ទទួលបានឯកសារក្នុង chat=%s: file_name=%r, mime_type=%r",
-            chat.id,
-            message.document.file_name,
-            message.document.mime_type,
-        )
-        doc_result = analyze_document(message.document.file_name)
-        if doc_result:
-            action, doc_reason = doc_result
-            if action == "delete":
-                delete_reasons.append(doc_reason)
-            else:
-                warn_reasons.append(doc_reason)
-
-    if not delete_reasons and not warn_reasons:
-        return
-
-    all_reasons = delete_reasons + warn_reasons
-    reason_text = "; ".join(all_reasons)
-
-    if SKIP_ADMINS and await is_admin(update, context):
-        logger.info("រំលងសារពី admin/owner ក្នុង chat=%s (%s)", chat.id, reason_text)
-        return
-
-    # ក្នុង Private chat គ្រាន់តែជូនដំណឹង មិនលុបសារទេ ដើម្បីងាយស្រួលសាកល្បង
-    if chat.type == ChatType.PRIVATE:
-        await message.reply_text(f"⚠️ រកឃើញហានិភ័យ: {reason_text}")
-        return
-
-    # សម្រាប់ Archive (.zip/.rar/.7z) -> ផ្ញើសារព្រមានដោយមិនលុបសារ (លើកលែង BLOCK_ARCHIVES=true)
-    if not delete_reasons and warn_reasons:
-        try:
-            await message.reply_text(
-                "⚠️ ប្រយ័ត្នសុវត្ថិភាព!\n"
-                f"{'; '.join(warn_reasons)}\n"
-                "💡 ស្កេនជាមួយ Microsoft Defender ឬ Antivirus ជានិច្ចមុនបើក។"
+        photo_id = topup.get("proof_photo_file_id")
+        if photo_id:
+            await context.bot.send_photo(
+                chat_id=cfg.owner_id,
+                photo=photo_id,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+                reply_markup=markup,
             )
-            logger.info("បានព្រមានឯកសារបង្រួមក្នុង chat=%s (%s)", chat.id, reason_text)
-        except TelegramError as e:
-            logger.error("មិនអាចផ្ញើសារព្រមានបានទេ (chat=%s): %s", chat.id, e)
-        return
+        else:
+            await context.bot.send_message(
+                chat_id=cfg.owner_id,
+                text=caption,
+                parse_mode=ParseMode.HTML,
+                reply_markup=markup,
+            )
+        return True
+    except TelegramError as exc:
+        logger.error("Failed to notify OWNER_ID %s about top-up #%s: %s", cfg.owner_id, topup["id"], exc)
+        return False
 
-    if message.from_user:
-        safe_name = html.escape(message.from_user.first_name)
-        user_mention = f'<a href="tg://user?id={message.from_user.id}">{safe_name}</a>'
-        log_actor = f"{message.from_user.first_name} (id={message.from_user.id})"
-    elif message.sender_chat and message.sender_chat.title:
-        user_mention = html.escape(message.sender_chat.title)
-        log_actor = f"{message.sender_chat.title} (sender_chat={message.sender_chat.id})"
-    else:
-        user_mention = "អ្នកប្រើប្រាស់"
-        log_actor = "unknown"
 
+async def send_order_to_owner(
+    context: ContextTypes.DEFAULT_TYPE,
+    order: dict,
+    customer_row: dict,
+) -> bool:
+    cfg = get_cfg(context)
+    if not cfg.owner_id:
+        return False
+    text = build_order_admin_text(order, customer_row, cfg)
+    markup = approval_keyboard("order", order["id"])
     try:
-        # លុបសារគ្រោះថ្នាក់ចោល
-        await message.delete()
-        warning = await context.bot.send_message(
-            chat_id=chat.id,
-            text=(
-                f"⚠️ សួស្តី {user_mention}! សាររបស់អ្នកត្រូវបានលុប\n"
-                f"រកឃើញហានិភ័យ: {html.escape(reason_text)}"
-            ),
+        await context.bot.send_message(
+            chat_id=cfg.owner_id,
+            text=text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=markup,
+        )
+        return True
+    except TelegramError as exc:
+        logger.error("Failed to notify OWNER_ID %s about order #%s: %s", cfg.owner_id, order["id"], exc)
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Basic commands & menu navigation
+# ---------------------------------------------------------------------------
+
+async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    cfg = get_cfg(context)
+    user_row = ensure_user(update, context)
+    text = (
+        f"👋 Welcome, <b>{html.escape(user_row['full_name'])}</b>!\n\n"
+        f"Your wallet balance: <b>{fmt_money(user_row['balance_cents'], cfg)}</b>\n"
+        "Use the buttons below or type /profile, /topup, /shop, or /orders."
+    )
+    await update.effective_message.reply_text(
+        text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=main_menu_keyboard(user_row["user_id"], cfg),
+    )
+
+
+async def profile_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    cfg = get_cfg(context)
+    user_row = ensure_user(update, context)
+    approved = get_db(context).get_user_approved_order_count(user_row["user_id"])
+    text = build_profile_text(user_row, cfg, approved)
+    await update.effective_message.reply_text(
+        text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=main_menu_keyboard(user_row["user_id"], cfg),
+    )
+
+
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    cfg = get_cfg(context)
+    uid = update.effective_user.id
+    text = (
+        "<b>❓ Available Commands</b>\n\n"
+        "/start — Open the main menu\n"
+        "/profile — View your Telegram ID &amp; wallet balance\n"
+        "/topup — Submit a wallet top-up request\n"
+        "/shop — Browse items and place an order\n"
+        "/orders — View your recent top-ups &amp; orders\n"
+        "/cancel — Cancel the current step"
+    )
+    if is_owner(uid, cfg):
+        text += (
+            "\n\n<b>👑 Owner Commands</b>\n"
+            "/admin — View dashboard summary\n"
+            "/pending — Re-send pending requests with Approve/Reject buttons\n"
+            "/addproduct <code>Name | Price | Description</code>\n"
+            "/delproduct <code>ID</code>"
+        )
+    await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML)
+
+
+async def orders_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    cfg = get_cfg(context)
+    user_row = ensure_user(update, context)
+    topups, orders = get_db(context).get_user_history(user_row["user_id"], limit=5)
+
+    status_badge = {"pending": "⏳ pending", "approved": "✅ approved", "rejected": "❌ rejected"}
+    lines = ["<b>📦 Your Recent Activity</b>\n"]
+
+    lines.append("<b>Recent Orders:</b>")
+    if not orders:
+        lines.append("• No orders yet.")
+    else:
+        for o in orders:
+            lines.append(
+                f"• #{o['id']} — {html.escape(o['product_name'])} ×{o['quantity']} "
+                f"({fmt_money(o['total_cents'], cfg)}) — {status_badge.get(o['status'], o['status'])}"
+            )
+
+    lines.append("\n<b>Recent Top-Ups:</b>")
+    if not topups:
+        lines.append("• No top-ups yet.")
+    else:
+        for t in topups:
+            lines.append(
+                f"• #{t['id']} — {fmt_money(t['amount_cents'], cfg)} — {status_badge.get(t['status'], t['status'])}"
+            )
+
+    await update.effective_message.reply_text(
+        "\n".join(lines),
+        parse_mode=ParseMode.HTML,
+        reply_markup=main_menu_keyboard(user_row["user_id"], cfg),
+    )
+
+
+async def show_shop(update: Update, context: ContextTypes.DEFAULT_TYPE, edit: bool = False) -> None:
+    cfg = get_cfg(context)
+    user_row = ensure_user(update, context)
+    products = get_db(context).list_products(active_only=True)
+
+    if not products:
+        text = "<b>🛒 Shop</b>\n\nNo products are currently available."
+        markup = main_menu_keyboard(user_row["user_id"], cfg)
+    else:
+        lines = [
+            f"<b>🛒 Shop</b>  |  Balance: <b>{fmt_money(user_row['balance_cents'], cfg)}</b>\n",
+            "Tap an item to view details and order:",
+        ]
+        buttons = []
+        for p in products:
+            buttons.append(
+                [
+                    InlineKeyboardButton(
+                        f"{p['name']} — {fmt_money(p['price_cents'], cfg)}",
+                        callback_data=f"shop:view:{p['id']}",
+                    )
+                ]
+            )
+        buttons.append([InlineKeyboardButton("💳 Top Up Wallet", callback_data="menu:topup")])
+        buttons.append([InlineKeyboardButton("⬅️ Main Menu", callback_data="menu:home")])
+        text = "\n".join(lines)
+        markup = InlineKeyboardMarkup(buttons)
+
+    if edit and update.callback_query:
+        await update.callback_query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+    else:
+        await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+
+
+async def shop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await show_shop(update, context, edit=False)
+
+
+async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    cfg = get_cfg(context)
+    user_row = ensure_user(update, context)
+    action = query.data.split(":", 1)[1]
+
+    if action == "home":
+        text = (
+            f"👋 Welcome back, <b>{html.escape(user_row['full_name'])}</b>!\n\n"
+            f"Your wallet balance: <b>{fmt_money(user_row['balance_cents'], cfg)}</b>"
+        )
+        await query.edit_message_text(
+            text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=main_menu_keyboard(user_row["user_id"], cfg),
+        )
+    elif action == "profile":
+        approved = get_db(context).get_user_approved_order_count(user_row["user_id"])
+        text = build_profile_text(user_row, cfg, approved)
+        await query.edit_message_text(
+            text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=main_menu_keyboard(user_row["user_id"], cfg),
+        )
+    elif action == "shop":
+        await show_shop(update, context, edit=True)
+    elif action == "orders":
+        topups, orders = get_db(context).get_user_history(user_row["user_id"], limit=5)
+        status_badge = {"pending": "⏳ pending", "approved": "✅ approved", "rejected": "❌ rejected"}
+        lines = ["<b>📦 Your Recent Activity</b>\n", "<b>Recent Orders:</b>"]
+        if not orders:
+            lines.append("• No orders yet.")
+        else:
+            for o in orders:
+                lines.append(
+                    f"• #{o['id']} — {html.escape(o['product_name'])} ×{o['quantity']} "
+                    f"({fmt_money(o['total_cents'], cfg)}) — {status_badge.get(o['status'], o['status'])}"
+                )
+        lines.append("\n<b>Recent Top-Ups:</b>")
+        if not topups:
+            lines.append("• No top-ups yet.")
+        else:
+            for t in topups:
+                lines.append(
+                    f"• #{t['id']} — {fmt_money(t['amount_cents'], cfg)} — {status_badge.get(t['status'], t['status'])}"
+                )
+        await query.edit_message_text(
+            "\n".join(lines),
+            parse_mode=ParseMode.HTML,
+            reply_markup=main_menu_keyboard(user_row["user_id"], cfg),
+        )
+    elif action == "help":
+        await help_cmd(update, context)
+    elif action == "admin":
+        if not is_owner(user_row["user_id"], cfg):
+            await query.answer("⛔ Owner only.", show_alert=True)
+            return
+        await send_admin_dashboard(update, context, edit=True)
+
+
+# ---------------------------------------------------------------------------
+# Top-up conversation
+# ---------------------------------------------------------------------------
+
+def topup_amount_keyboard(cfg: Config) -> InlineKeyboardMarkup:
+    presets = [100, 500, 1000, 2000, 5000]
+    row1 = [
+        InlineKeyboardButton(fmt_money(c, cfg), callback_data=f"topup_amt:{c}")
+        for c in presets[:3]
+    ]
+    row2 = [
+        InlineKeyboardButton(fmt_money(c, cfg), callback_data=f"topup_amt:{c}")
+        for c in presets[3:]
+    ]
+    row2.append(InlineKeyboardButton("✏️ Custom", callback_data="topup_amt:custom"))
+    return InlineKeyboardMarkup([row1, row2, [InlineKeyboardButton("❌ Cancel", callback_data="action:cancel")]])
+
+
+async def topup_entry(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    cfg = get_cfg(context)
+    ensure_user(update, context)
+    text = (
+        "<b>💳 Top Up Wallet</b>\n\n"
+        "Select an amount below (or tap <b>Custom</b>):"
+    )
+    markup = topup_amount_keyboard(cfg)
+    if update.callback_query:
+        await update.callback_query.answer()
+        await update.callback_query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+    else:
+        await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+    return TOPUP_CUSTOM_AMOUNT
+
+
+async def send_khqr_photo(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    cfg: Config,
+    amount_cents: int,
+) -> None:
+    """Send ACLEDA KHQR photo if configured and present on disk."""
+    if not cfg.khqr_image_path.exists():
+        return
+    try:
+        with cfg.khqr_image_path.open("rb") as photo:
+            await context.bot.send_photo(
+                chat_id=chat_id,
+                photo=photo,
+                caption=(
+                    f"🏦 <b>ACLEDA Bank KHQR — {fmt_money(amount_cents, cfg)}</b>\n"
+                    "👤 Account Name: សុង ពិសិត\n"
+                    "💵 Account (USD): <code>0100-06354424-15</code>\n"
+                    "After paying, send your receipt screenshot here."
+                ),
+                parse_mode=ParseMode.HTML,
+            )
+    except (OSError, TelegramError) as exc:
+        logger.warning("Could not send KHQR photo: %s", exc)
+
+
+async def topup_amount_selected(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+    cfg = get_cfg(context)
+    val = query.data.split(":", 1)[1]
+
+    if val == "custom":
+        await query.edit_message_text(
+            f"✏️ Enter the top-up amount in {html.escape(cfg.currency_symbol)} (example: <code>15.50</code>)\n"
+            "Type /cancel to stop.",
             parse_mode=ParseMode.HTML,
         )
-        if WARNING_DELETE_SECONDS > 0:
-            asyncio.create_task(delete_message_later(warning, WARNING_DELETE_SECONDS))
+        return TOPUP_CUSTOM_AMOUNT
 
-        logger.info(
-            "បានលុបសារពី %s ក្នុង chat=%s (%s)",
-            log_actor,
-            chat.id,
-            reason_text,
+    amount_cents = int(val)
+    context.user_data["topup_amount_cents"] = amount_cents
+    await query.edit_message_text(
+        f"<b>💳 Top-Up Amount: {fmt_money(amount_cents, cfg)}</b>\n\n"
+        f"{html.escape(cfg.payment_info)}\n\n"
+        "After paying, send a <b>screenshot photo</b> of your receipt (recommended) "
+        "or type your <b>payment reference / transaction note</b>.\n"
+        "Type /cancel to abort.",
+        parse_mode=ParseMode.HTML,
+    )
+    if query.message:
+        await send_khqr_photo(context, query.message.chat_id, cfg, amount_cents)
+    return TOPUP_PROOF
+
+
+async def topup_custom_amount_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    cfg = get_cfg(context)
+    raw = update.effective_message.text or ""
+    try:
+        amount_cents = parse_amount_to_cents(raw, min_cents=10, max_cents=1_000_000)
+    except ValueError as exc:
+        await update.effective_message.reply_text(
+            f"⚠️ {html.escape(str(exc))}\nPlease enter a valid amount (e.g., <code>5</code> or <code>12.50</code>), or /cancel.",
+            parse_mode=ParseMode.HTML,
         )
-    except Forbidden:
-        logger.error(
-            "មិនអាចលុបសារបានទេ (chat=%s): Bot មិនមានសិទ្ធិ Administrator (Delete Messages)។",
-            chat.id,
+        return TOPUP_CUSTOM_AMOUNT
+
+    context.user_data["topup_amount_cents"] = amount_cents
+    await update.effective_message.reply_text(
+        f"<b>💳 Top-Up Amount: {fmt_money(amount_cents, cfg)}</b>\n\n"
+        f"{html.escape(cfg.payment_info)}\n\n"
+        "After paying, send a <b>screenshot photo</b> of your receipt or type your "
+        "<b>payment reference / transaction note</b>.\n"
+        "Type /cancel to abort.",
+        parse_mode=ParseMode.HTML,
+    )
+    await send_khqr_photo(context, update.effective_message.chat_id, cfg, amount_cents)
+    return TOPUP_PROOF
+
+
+async def topup_receive_proof(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    cfg = get_cfg(context)
+    user_row = ensure_user(update, context)
+    amount_cents = context.user_data.pop("topup_amount_cents", None)
+    if not amount_cents:
+        await update.effective_message.reply_text("Session expired. Please run /topup again.")
+        return ConversationHandler.END
+
+    msg = update.effective_message
+    photo_file_id = msg.photo[-1].file_id if msg.photo else None
+    proof_text = (msg.caption if msg.photo else msg.text) or ""
+    if not photo_file_id and not proof_text.strip():
+        await msg.reply_text("Please send a payment screenshot photo or a reference note, or /cancel.")
+        context.user_data["topup_amount_cents"] = amount_cents
+        return TOPUP_PROOF
+
+    topup = get_db(context).create_topup(
+        user_id=user_row["user_id"],
+        amount_cents=amount_cents,
+        proof_text=proof_text,
+        proof_photo_file_id=photo_file_id,
+    )
+    notified = await send_topup_to_owner(context, topup, user_row)
+
+    reply = (
+        f"✅ <b>Top-Up Request #{topup['id']} Submitted!</b>\n\n"
+        f"• Amount: <b>{fmt_money(topup['amount_cents'], cfg)}</b>\n"
+        "• Status: ⏳ Waiting for owner approval\n\n"
+        "You'll receive a message as soon as it's approved or rejected."
+    )
+    if not notified:
+        reply += (
+            "\n\n<i>⚠️ Note: The bot owner could not be notified yet "
+            "(make sure OWNER_ID is set in .env and the owner has pressed /start in this bot).</i>"
         )
-    except BadRequest as e:
-        logger.error("កំហុស BadRequest ពេលលុប ឬផ្ញើសារ (chat=%s): %s", chat.id, e)
-    except TelegramError as e:
-        logger.error("កំហុស Telegram ពេលដំណើរការ (chat=%s): %s", chat.id, e)
+    await msg.reply_text(
+        reply,
+        parse_mode=ParseMode.HTML,
+        reply_markup=main_menu_keyboard(user_row["user_id"], cfg),
+    )
+    return ConversationHandler.END
+
+
+# ---------------------------------------------------------------------------
+# Shop / Order flow
+# ---------------------------------------------------------------------------
+
+async def shop_view_product(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    cfg = get_cfg(context)
+    user_row = ensure_user(update, context)
+    product_id = int(query.data.split(":")[2])
+    product = get_db(context).get_product(product_id)
+    if not product:
+        await query.edit_message_text("This product is no longer available.")
+        return
+
+    text = (
+        f"<b>{html.escape(product['name'])}</b>\n"
+        f"Price: <b>{fmt_money(product['price_cents'], cfg)}</b> each\n"
+        f"Your balance: <b>{fmt_money(user_row['balance_cents'], cfg)}</b>\n\n"
+        f"{html.escape(product.get('description') or '')}\n\n"
+        "Choose a quantity to order:"
+    )
+    qty_row = [
+        InlineKeyboardButton(f"Buy ×{q} ({fmt_money(product['price_cents'] * q, cfg)})", callback_data=f"order_qty:{product_id}:{q}")
+        for q in (1, 2)
+    ]
+    qty_row2 = [
+        InlineKeyboardButton(f"Buy ×{q} ({fmt_money(product['price_cents'] * q, cfg)})", callback_data=f"order_qty:{product_id}:{q}")
+        for q in (3, 5)
+    ]
+    markup = InlineKeyboardMarkup(
+        [qty_row, qty_row2, [InlineKeyboardButton("⬅️ Back to Shop", callback_data="menu:shop")]]
+    )
+    await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+
+
+async def order_qty_entry(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+    cfg = get_cfg(context)
+    user_row = ensure_user(update, context)
+    _, product_id_str, qty_str = query.data.split(":")
+    product_id, qty = int(product_id_str), int(qty_str)
+
+    product = get_db(context).get_product(product_id)
+    if not product:
+        await query.edit_message_text("This product is no longer available.")
+        return ConversationHandler.END
+
+    total_cents = int(product["price_cents"]) * qty
+    if user_row["balance_cents"] < total_cents:
+        short = total_cents - user_row["balance_cents"]
+        await query.edit_message_text(
+            f"⚠️ <b>Insufficient Balance</b>\n\n"
+            f"• Order total: <b>{fmt_money(total_cents, cfg)}</b>\n"
+            f"• Your balance: <b>{fmt_money(user_row['balance_cents'], cfg)}</b>\n"
+            f"• Short by: <b>{fmt_money(short, cfg)}</b>\n\n"
+            "Top up your wallet first, then place your order.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton("💳 Top Up Wallet", callback_data="menu:topup")],
+                    [InlineKeyboardButton("⬅️ Back to Shop", callback_data="menu:shop")],
+                ]
+            ),
+        )
+        return ConversationHandler.END
+
+    context.user_data["pending_order"] = {
+        "product_id": product_id,
+        "product_name": product["name"],
+        "quantity": qty,
+        "total_cents": total_cents,
+    }
+    await query.edit_message_text(
+        f"<b>Confirm Order:</b> {html.escape(product['name'])} ×{qty} "
+        f"(<b>{fmt_money(total_cents, cfg)}</b>)\n\n"
+        "Send any delivery note/account ID/email for this order, or type /skip to submit without a note.\n"
+        "Type /cancel to abort.",
+        parse_mode=ParseMode.HTML,
+    )
+    return ORDER_NOTE
+
+
+async def order_submit_note(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    cfg = get_cfg(context)
+    user_row = ensure_user(update, context)
+    pending = context.user_data.pop("pending_order", None)
+    if not pending:
+        await update.effective_message.reply_text("Session expired. Please run /shop again.")
+        return ConversationHandler.END
+
+    raw_text = (update.effective_message.text or "").strip()
+    note = "" if raw_text == "/skip" else raw_text
+
+    ok, err, order, new_bal = get_db(context).create_order(
+        user_id=user_row["user_id"],
+        product_id=pending["product_id"],
+        quantity=pending["quantity"],
+        customer_note=note,
+    )
+    if not ok:
+        if err == "INSUFFICIENT_BALANCE":
+            text = (
+                f"⚠️ Insufficient balance ({fmt_money(new_bal or 0, cfg)}). "
+                "Please use /topup first."
+            )
+        else:
+            text = f"⚠️ Could not place order: {html.escape(err)}"
+        await update.effective_message.reply_text(
+            text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=main_menu_keyboard(user_row["user_id"], cfg),
+        )
+        return ConversationHandler.END
+
+    notified = await send_order_to_owner(context, order, user_row)
+    reply = (
+        f"✅ <b>Order #{order['id']} Placed!</b>\n\n"
+        f"• Item: {html.escape(order['product_name'])} ×{order['quantity']}\n"
+        f"• Paid from wallet: <b>{fmt_money(order['total_cents'], cfg)}</b>\n"
+        f"• Remaining balance: <b>{fmt_money(new_bal, cfg)}</b>\n"
+        "• Status: ⏳ Waiting for owner approval\n\n"
+        "<i>If rejected, the amount is automatically refunded to your wallet.</i>"
+    )
+    if not notified:
+        reply += (
+            "\n\n<i>⚠️ Note: The bot owner could not be notified yet "
+            "(check OWNER_ID in .env and ensure the owner pressed /start).</i>"
+        )
+    await update.effective_message.reply_text(
+        reply,
+        parse_mode=ParseMode.HTML,
+        reply_markup=main_menu_keyboard(user_row["user_id"], cfg),
+    )
+    return ConversationHandler.END
+
+
+async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    context.user_data.pop("topup_amount_cents", None)
+    context.user_data.pop("pending_order", None)
+    cfg = get_cfg(context)
+    await update.effective_message.reply_text(
+        "Cancelled.",
+        reply_markup=main_menu_keyboard(update.effective_user.id, cfg),
+    )
+    return ConversationHandler.END
+
+
+async def cancel_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+    context.user_data.pop("topup_amount_cents", None)
+    context.user_data.pop("pending_order", None)
+    cfg = get_cfg(context)
+    await query.edit_message_text(
+        "Cancelled.",
+        reply_markup=main_menu_keyboard(update.effective_user.id, cfg),
+    )
+    return ConversationHandler.END
+
+
+# ---------------------------------------------------------------------------
+# Owner / Admin commands & Approve / Reject buttons
+# ---------------------------------------------------------------------------
+
+async def send_admin_dashboard(update: Update, context: ContextTypes.DEFAULT_TYPE, edit: bool = False) -> None:
+    cfg = get_cfg(context)
+    stats = get_db(context).get_stats()
+    text = (
+        "<b>👑 Admin Dashboard</b>\n\n"
+        f"• Users: <b>{stats['users_count']}</b>\n"
+        f"• Pending Top-Ups: <b>{stats['pending_topups']}</b>\n"
+        f"• Pending Orders: <b>{stats['pending_orders']}</b>\n"
+        f"• Total User Balances: <b>{fmt_money(stats['total_balance_cents'], cfg)}</b>\n"
+        f"• Approved Revenue: <b>{fmt_money(stats['approved_revenue_cents'], cfg)}</b>\n\n"
+        "Use /pending to re-send pending requests with Approve/Reject buttons."
+    )
+    markup = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("🔔 Show Pending Requests", callback_data="admin:pending")],
+            [InlineKeyboardButton("⬅️ Main Menu", callback_data="menu:home")],
+        ]
+    )
+    if edit and update.callback_query:
+        await update.callback_query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+    else:
+        await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+
+
+async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    cfg = get_cfg(context)
+    if not is_owner(update.effective_user.id, cfg):
+        await update.effective_message.reply_text("⛔ Owner only.")
+        return
+    await send_admin_dashboard(update, context, edit=False)
+
+
+async def send_all_pending(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    cfg = get_cfg(context)
+    topups, orders = get_db(context).get_pending_items()
+    if not topups and not orders:
+        await update.effective_message.reply_text("✅ No pending top-ups or orders right now.")
+        return
+
+    for t in topups:
+        await send_topup_to_owner(context, t, t)
+    for o in orders:
+        await send_order_to_owner(context, o, o)
+    await update.effective_message.reply_text(
+        f"Sent {len(topups)} pending top-up(s) and {len(orders)} pending order(s)."
+    )
+
+
+async def pending_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    cfg = get_cfg(context)
+    if not is_owner(update.effective_user.id, cfg):
+        await update.effective_message.reply_text("⛔ Owner only.")
+        return
+    await send_all_pending(update, context)
+
+
+async def admin_pending_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    cfg = get_cfg(context)
+    if not is_owner(update.effective_user.id, cfg):
+        await query.answer("⛔ Owner only.", show_alert=True)
+        return
+    await query.answer()
+    await send_all_pending(update, context)
+
+
+async def addproduct_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    cfg = get_cfg(context)
+    if not is_owner(update.effective_user.id, cfg):
+        await update.effective_message.reply_text("⛔ Owner only.")
+        return
+
+    raw = " ".join(context.args).strip()
+    parts = [p.strip() for p in raw.split("|")]
+    if len(parts) < 2 or not parts[0]:
+        await update.effective_message.reply_text(
+            "Usage: <code>/addproduct Name | Price | Description</code>\n"
+            "Example: <code>/addproduct Pro Plan | 5.00 | 30-day access</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    name = parts[0]
+    try:
+        price_cents = parse_amount_to_cents(parts[1], min_cents=1, max_cents=10_000_000)
+    except ValueError as exc:
+        await update.effective_message.reply_text(f"⚠️ Invalid price: {html.escape(str(exc))}")
+        return
+    desc = parts[2] if len(parts) >= 3 else ""
+
+    prod = get_db(context).add_product(name, price_cents, desc)
+    await update.effective_message.reply_text(
+        f"✅ Added product <b>#{prod['id']}</b>: {html.escape(prod['name'])} — <b>{fmt_money(prod['price_cents'], cfg)}</b>",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def delproduct_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    cfg = get_cfg(context)
+    if not is_owner(update.effective_user.id, cfg):
+        await update.effective_message.reply_text("⛔ Owner only.")
+        return
+    if not context.args or not context.args[0].isdigit():
+        await update.effective_message.reply_text("Usage: <code>/delproduct ID</code>", parse_mode=ParseMode.HTML)
+        return
+    pid = int(context.args[0])
+    removed = get_db(context).deactivate_product(pid)
+    if removed:
+        await update.effective_message.reply_text(f"🗑️ Product #{pid} removed from shop.")
+    else:
+        await update.effective_message.reply_text(f"Product #{pid} was not found or already removed.")
+
+
+async def edit_admin_message(query, new_html: str) -> None:
+    """Safely updates either a photo caption or a text message."""
+    if query.message and query.message.photo:
+        await query.edit_message_caption(caption=new_html, parse_mode=ParseMode.HTML, reply_markup=None)
+    else:
+        await query.edit_message_text(text=new_html, parse_mode=ParseMode.HTML, reply_markup=None)
+
+
+async def approval_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    cfg = get_cfg(context)
+    actor_id = update.effective_user.id
+
+    if not is_owner(actor_id, cfg):
+        await query.answer("⛔ Only the bot owner can approve or reject requests.", show_alert=True)
+        return
+
+    match = APPROVAL_PATTERN.match(query.data or "")
+    if not match:
+        await query.answer("Invalid button data.", show_alert=True)
+        return
+
+    kind, action, item_id_str = match.groups()
+    item_id = int(item_id_str)
+    db = get_db(context)
+    stamp = utc_now_iso()
+
+    if kind == "topup":
+        changed, topup, new_bal = db.resolve_topup(item_id, action, actor_id)
+        if not topup:
+            await query.answer("Top-up not found.", show_alert=True)
+            return
+        if not changed:
+            await query.answer(f"Already {topup['status']}.", show_alert=True)
+            return
+
+        customer = db.get_user(topup["user_id"]) or {
+            "user_id": topup["user_id"],
+            "username": None,
+            "full_name": "Customer",
+        }
+        base_caption = build_topup_admin_caption(topup, customer, cfg).rsplit("\n\n", 1)[0]
+        if action == "approve":
+            result_line = f"\n\n✅ <b>APPROVED</b> at {stamp} (New bal: {fmt_money(new_bal, cfg)})"
+            customer_msg = (
+                f"✅ <b>Top-Up #{topup['id']} Approved!</b>\n\n"
+                f"• Added: <b>{fmt_money(topup['amount_cents'], cfg)}</b>\n"
+                f"• New Balance: <b>{fmt_money(new_bal, cfg)}</b>"
+            )
+            toast = f"Approved top-up #{item_id}"
+        else:
+            result_line = f"\n\n❌ <b>REJECTED</b> at {stamp}"
+            customer_msg = (
+                f"❌ <b>Top-Up #{topup['id']} Rejected</b>\n\n"
+                f"• Amount: {fmt_money(topup['amount_cents'], cfg)}\n"
+                "Please double-check your payment proof or contact support."
+            )
+            toast = f"Rejected top-up #{item_id}"
+
+        await query.answer(toast)
+        await edit_admin_message(query, base_caption + result_line)
+        try:
+            await context.bot.send_message(
+                chat_id=topup["user_id"],
+                text=customer_msg,
+                parse_mode=ParseMode.HTML,
+            )
+        except TelegramError as exc:
+            logger.warning("Could not DM customer %s: %s", topup["user_id"], exc)
+
+    elif kind == "order":
+        changed, order, new_bal = db.resolve_order(item_id, action, actor_id)
+        if not order:
+            await query.answer("Order not found.", show_alert=True)
+            return
+        if not changed:
+            await query.answer(f"Already {order['status']}.", show_alert=True)
+            return
+
+        customer = db.get_user(order["user_id"]) or {
+            "user_id": order["user_id"],
+            "username": None,
+            "full_name": "Customer",
+        }
+        base_text = build_order_admin_text(order, customer, cfg).rsplit("\n\n", 1)[0]
+        if action == "approve":
+            result_line = f"\n\n✅ <b>APPROVED</b> at {stamp}"
+            customer_msg = (
+                f"✅ <b>Order #{order['id']} Approved!</b>\n\n"
+                f"• Item: {html.escape(order['product_name'])} ×{order['quantity']}\n"
+                f"• Total: {fmt_money(order['total_cents'], cfg)}\n"
+                "Thank you for your order!"
+            )
+            toast = f"Approved order #{item_id}"
+        else:
+            result_line = f"\n\n❌ <b>REJECTED &amp; REFUNDED</b> at {stamp} (Bal: {fmt_money(new_bal, cfg)})"
+            customer_msg = (
+                f"❌ <b>Order #{order['id']} Rejected</b>\n\n"
+                f"• Item: {html.escape(order['product_name'])} ×{order['quantity']}\n"
+                f"• Refunded to wallet: <b>{fmt_money(order['total_cents'], cfg)}</b>\n"
+                f"• New Balance: <b>{fmt_money(new_bal, cfg)}</b>"
+            )
+            toast = f"Rejected & refunded order #{item_id}"
+
+        await query.answer(toast)
+        await edit_admin_message(query, base_text + result_line)
+        try:
+            await context.bot.send_message(
+                chat_id=order["user_id"],
+                text=customer_msg,
+                parse_mode=ParseMode.HTML,
+            )
+        except TelegramError as exc:
+            logger.warning("Could not DM customer %s: %s", order["user_id"], exc)
+
+
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    logger.error("Unhandled exception while processing update:", exc_info=context.error)
+
+
+async def post_init(application: Application) -> None:
+    cfg: Config = application.bot_data["config"]
+    try:
+        # Clear any old webhook so long polling always receives updates.
+        await application.bot.delete_webhook(drop_pending_updates=False)
+    except TelegramError as exc:
+        logger.warning("Could not delete existing webhook: %s", exc)
+
+    commands = [
+        BotCommand("start", "Open the main menu"),
+        BotCommand("profile", "Show your Telegram ID and wallet balance"),
+        BotCommand("topup", "Request a wallet top-up (ACLEDA KHQR)"),
+        BotCommand("shop", "Browse items and place an order"),
+        BotCommand("orders", "View your recent orders and top-ups"),
+        BotCommand("rules", "IT Security Handbook rules"),
+        BotCommand("check", "Check if a URL/domain is safe"),
+        BotCommand("help", "Show help and commands"),
+        BotCommand("cancel", "Cancel the current step"),
+    ]
+    await application.bot.set_my_commands(commands)
+
+    me = await application.bot.get_me()
+    logger.info("Bot connected as @%s (id=%s)", me.username, me.id)
+    if cfg.owner_id == 0:
+        logger.warning(
+            "OWNER_ID is 0 (not configured). Open @%s, send /profile, copy your ID into .env, and restart!",
+            me.username,
+        )
+    else:
+        logger.info("Admin OWNER_ID locked to: %s", cfg.owner_id)
 
 
 def main() -> None:
-    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    if not token:
-        raise RuntimeError(
-            "រកមិនឃើញ TELEGRAM_BOT_TOKEN ទេ! "
-            "សូមកំណត់ environment variable មុនដំណើរការ bot។\n"
-            'ឧទាហរណ៍ (PowerShell): $env:TELEGRAM_BOT_TOKEN="YOUR_BOT_TOKEN"'
-        )
+    cfg = load_config()
+    db = Database(cfg.db_path)
 
-    application = (
-        ApplicationBuilder()
-        .token(token)
-        .post_init(store_handlers.register_bot_commands)
-        .build()
+    app = Application.builder().token(cfg.bot_token).post_init(post_init).build()
+    app.bot_data["config"] = cfg
+    app.bot_data["db"] = db
+
+    topup_conv = ConversationHandler(
+        entry_points=[
+            CommandHandler("topup", topup_entry),
+            CallbackQueryHandler(topup_entry, pattern=r"^menu:topup$"),
+        ],
+        states={
+            TOPUP_CUSTOM_AMOUNT: [
+                CallbackQueryHandler(topup_amount_selected, pattern=r"^topup_amt:(\d+|custom)$"),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, topup_custom_amount_text),
+            ],
+            TOPUP_PROOF: [
+                MessageHandler((filters.PHOTO | filters.TEXT) & ~filters.COMMAND, topup_receive_proof),
+            ],
+        },
+        fallbacks=[
+            CommandHandler("cancel", cancel_cmd),
+            CallbackQueryHandler(cancel_cb, pattern=r"^action:cancel$"),
+        ],
+        allow_reentry=True,
+        per_chat=True,
+        per_user=True,
+        conversation_timeout=600,
     )
-    application.bot_data["blocklist"] = load_blocklist()
-    application.bot_data["store"] = store.load_store()
 
-    # ពាក្យបញ្ជាទូទៅ និង Security
-    application.add_handler(CommandHandler("start", start_command))
-    application.add_handler(CommandHandler("help", help_command))
-    application.add_handler(CommandHandler("rules", rules_command))
-    application.add_handler(CommandHandler("check", check_command))
-    application.add_handler(CommandHandler("block", block_command))
-    application.add_handler(CommandHandler("unblock", unblock_command))
-    application.add_handler(CommandHandler("listblocked", list_blocked_command))
-
-    # ពាក្យបញ្ជា Digital Store & Inline Buttons
-    application.add_handler(CommandHandler("products", store_handlers.products_command))
-    application.add_handler(CommandHandler("search", store_handlers.search_command))
-    application.add_handler(CommandHandler("profile", store_handlers.profile_command))
-    application.add_handler(CommandHandler("balance", store_handlers.balance_command))
-    application.add_handler(CommandHandler("orders", store_handlers.orders_command))
-    application.add_handler(CommandHandler("addbalance", store_handlers.addbalance_command))
-    application.add_handler(CommandHandler("addproduct", store_handlers.addproduct_command))
-    application.add_handler(CallbackQueryHandler(store_handlers.handle_callback))
-
-    # ពិនិត្យសារអត្ថបទ, caption និងឯកសារភ្ជាប់ (រួមទាំងសារដែលកែប្រែ លើកលែង command)
-    message_filter = (
-        (filters.UpdateType.MESSAGE | filters.UpdateType.EDITED_MESSAGE)
-        & (filters.TEXT | filters.CAPTION | filters.Document.ALL)
-        & (~filters.COMMAND)
+    order_conv = ConversationHandler(
+        entry_points=[
+            CallbackQueryHandler(order_qty_entry, pattern=r"^order_qty:\d+:\d+$"),
+        ],
+        states={
+            ORDER_NOTE: [
+                CommandHandler("skip", order_submit_note),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, order_submit_note),
+            ],
+        },
+        fallbacks=[
+            CommandHandler("cancel", cancel_cmd),
+            CallbackQueryHandler(cancel_cb, pattern=r"^action:cancel$"),
+        ],
+        allow_reentry=True,
+        per_chat=True,
+        per_user=True,
+        conversation_timeout=600,
     )
-    application.add_handler(MessageHandler(message_filter, check_message))
 
-    logger.info(
-        "Bot កំពុងដំណើរការ... (blocklist=%d domains, auto-delete warning=%ds, skip_admins=%s, block_archives=%s)",
-        len(application.bot_data["blocklist"]),
-        WARNING_DELETE_SECONDS,
-        SKIP_ADMINS,
-        BLOCK_ARCHIVES,
-    )
-    application.run_polling(allowed_updates=Update.ALL_TYPES)
+    app.add_handler(topup_conv)
+    app.add_handler(order_conv)
+    app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler("profile", profile_cmd))
+    app.add_handler(CommandHandler("shop", shop_cmd))
+    app.add_handler(CommandHandler("orders", orders_cmd))
+    app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("admin", admin_cmd))
+    app.add_handler(CommandHandler("pending", pending_cmd))
+    app.add_handler(CommandHandler("addproduct", addproduct_cmd))
+    app.add_handler(CommandHandler("delproduct", delproduct_cmd))
+    app.add_handler(CommandHandler("cancel", cancel_cmd))
+
+    app.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^menu:(home|profile|shop|orders|help|admin)$"))
+    app.add_handler(CallbackQueryHandler(shop_view_product, pattern=r"^shop:view:\d+$"))
+    app.add_handler(CallbackQueryHandler(admin_pending_cb, pattern=r"^admin:pending$"))
+    app.add_handler(CallbackQueryHandler(approval_callback, pattern=APPROVAL_PATTERN))
+    register_security_handlers(app)
+    app.add_error_handler(error_handler)
+
+    app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":
