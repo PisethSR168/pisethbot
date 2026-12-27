@@ -16,7 +16,17 @@ from urllib.parse import urlparse
 from telegram import Message, MessageEntity, Update
 from telegram.constants import ChatMemberStatus, ChatType, ParseMode
 from telegram.error import BadRequest, Forbidden, TelegramError
-from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.ext import (
+    ApplicationBuilder,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+import store
+import store_handlers
 
 # កំណត់ Logging
 logging.basicConfig(
@@ -330,10 +340,11 @@ async def delete_message_later(message: Message, delay_seconds: int) -> None:
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """ឆ្លើយតបពេលមានអ្នកប្រើពាក្យបញ្ជា /start"""
     if update.message:
+        user_name = update.effective_user.first_name if update.effective_user else "អ្នកប្រើប្រាស់"
         await update.message.reply_text(
-            "សួស្តី! ខ្ញុំជា Bot ការពារតំណភ្ជាប់គ្រោះថ្នាក់។\n"
-            "សូមបន្ថែមខ្ញុំចូល Group ជា Administrator (មានសិទ្ធិ Delete Messages) ដើម្បីចាប់ផ្ដើមការពារ។\n\n"
-            "វាយ /help ដើម្បីមើលពាក្យបញ្ជាទាំងអស់។"
+            store_handlers.build_home_text(user_name),
+            reply_markup=store_handlers.build_home_keyboard(context.bot.username),
+            parse_mode=ParseMode.HTML,
         )
 
 
@@ -342,10 +353,16 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if update.message:
         await update.message.reply_text(
             "ការប្រើប្រាស់:\n"
-            "• ពិនិត្យតំណភ្ជាប់ក្នុងសារអត្ថបទ, caption, សារដែលកែប្រែ និង hyperlink ដែលលាក់។\n"
-            "• លុបសារដែលមានផ្ទុកតំណភ្ជាប់ ឬឯកសារគ្រោះថ្នាក់តាម IT Security Handbook។\n\n"
-            "ពាក្យបញ្ជា:\n"
-            "• /rules — មើលវិធានការសុវត្ថិភាព ៥ ចំណុច និងរបៀបបើកមើលកន្ទុយ File\n"
+            "• 🛍 Digital Store: ទិញសេវាកម្ម និងគណនីឌីជីថល។\n"
+            "• 🛡 IT Security: ពិនិត្យតំណភ្ជាប់ និងឯកសារគ្រោះថ្នាក់តាម IT Security Handbook។\n\n"
+            "ពាក្យបញ្ជា Store:\n"
+            "• /products — មើលបញ្ជីទំនិញ\n"
+            "• /search <keyword> — ស្វែងរកទំនិញ\n"
+            "• /profile — គណនី & សមតុល្យ\n"
+            "• /balance — បញ្ចូលលុយ (Top Up)\n"
+            "• /orders — មើលការបញ្ជាទិញ\n\n"
+            "ពាក្យបញ្ជា Security:\n"
+            "• /rules — វិធានការសុវត្ថិភាព ៥ ចំណុច និងរបៀបបើកមើលកន្ទុយ File\n"
             "• /check <url> — សាកល្បងពិនិត្យតំណភ្ជាប់\n"
             "• /block <domain> — បន្ថែមដូម៉ែនចូលបញ្ជីហាមឃាត់ (Admin ក្នុង Group)\n"
             "• /unblock <domain> — ដកដូម៉ែនចេញពីបញ្ជីហាមឃាត់ (Admin ក្នុង Group)\n"
@@ -610,10 +627,16 @@ def main() -> None:
             'ឧទាហរណ៍ (PowerShell): $env:TELEGRAM_BOT_TOKEN="YOUR_BOT_TOKEN"'
         )
 
-    application = ApplicationBuilder().token(token).build()
+    application = (
+        ApplicationBuilder()
+        .token(token)
+        .post_init(store_handlers.register_bot_commands)
+        .build()
+    )
     application.bot_data["blocklist"] = load_blocklist()
+    application.bot_data["store"] = store.load_store()
 
-    # ពាក្យបញ្ជា
+    # ពាក្យបញ្ជាទូទៅ និង Security
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CommandHandler("rules", rules_command))
@@ -621,6 +644,16 @@ def main() -> None:
     application.add_handler(CommandHandler("block", block_command))
     application.add_handler(CommandHandler("unblock", unblock_command))
     application.add_handler(CommandHandler("listblocked", list_blocked_command))
+
+    # ពាក្យបញ្ជា Digital Store & Inline Buttons
+    application.add_handler(CommandHandler("products", store_handlers.products_command))
+    application.add_handler(CommandHandler("search", store_handlers.search_command))
+    application.add_handler(CommandHandler("profile", store_handlers.profile_command))
+    application.add_handler(CommandHandler("balance", store_handlers.balance_command))
+    application.add_handler(CommandHandler("orders", store_handlers.orders_command))
+    application.add_handler(CommandHandler("addbalance", store_handlers.addbalance_command))
+    application.add_handler(CommandHandler("addproduct", store_handlers.addproduct_command))
+    application.add_handler(CallbackQueryHandler(store_handlers.handle_callback))
 
     # ពិនិត្យសារអត្ថបទ, caption និងឯកសារភ្ជាប់ (រួមទាំងសារដែលកែប្រែ លើកលែង command)
     message_filter = (

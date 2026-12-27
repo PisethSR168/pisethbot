@@ -2,3 +2,4 @@
 __pycache__/
 *.pyc
 data/blocked_domains.json
+data/store.json
